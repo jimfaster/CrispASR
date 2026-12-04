@@ -36,12 +36,13 @@ jobs:
             -DCRISPASR_BUILD_TESTS=OFF ^
             -DCRISPASR_BUILD_EXAMPLES=OFF ^
             -DCRISPASR_BUILD_SERVER=OFF ^
+            -DCRISPASR_BUILD_SPEECH_WORKER=ON ^
             -DGGML_VULKAN=ON ^
             -DGGML_CUDA=OFF ^
             -DGGML_NATIVE=OFF ^
             -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
             -DCRISPASR_OPUS_FETCH=ON
-          cmake --build build-libs --config Release -j %NUMBER_OF_PROCESSORS% --target crispasr-lib
+          cmake --build build-libs --config Release -j %NUMBER_OF_PROCESSORS% --target crispasr-lib crispasr-speech-worker
 
       - name: Package
         shell: pwsh
@@ -53,10 +54,19 @@ jobs:
             if (Test-Path $d) {
               Get-ChildItem "$d\*.dll" -ErrorAction SilentlyContinue |
                 Copy-Item -Destination "$OUT\bin\"
+              Get-ChildItem "$d\*.exe" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\bin\"
               Get-ChildItem "$d\ggml*.dll" -ErrorAction SilentlyContinue |
                 Copy-Item -Destination "$OUT\ggml\bin\"
             }
           }
+          $VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $REDIST_VERSION = (Get-Content "$VS\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt").Trim()
+          $REDIST = "$VS\VC\Redist\MSVC\$REDIST_VERSION\x64"
+          foreach ($name in "msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll") {
+            Copy-Item (Get-Item "$REDIST\Microsoft.VC*.CRT\$name").FullName -Destination "$OUT\bin\"
+          }
+          Copy-Item (Get-Item "$REDIST\Microsoft.VC*.OpenMP\vcomp140.dll").FullName -Destination "$OUT\bin\"
           $LIB_DIRS = @("build-libs\src\Release","build-libs\src")
           foreach ($d in $LIB_DIRS) {
             if (Test-Path $d) {

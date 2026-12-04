@@ -131,6 +131,7 @@ endif()
 option(CRISPASR_BUILD_TESTS    "crispasr: build tests"          ${CRISPASR_STANDALONE})
 option(CRISPASR_BUILD_EXAMPLES "crispasr: build examples"       ${CRISPASR_STANDALONE})
 option(CRISPASR_BUILD_SERVER   "crispasr: build server example" ${CRISPASR_STANDALONE})
+option(CRISPASR_BUILD_SPEECH_WORKER "crispasr: build the speech worker program" OFF)
 
 # 3rd party libs
 option(CRISPASR_CURL "crispasr: use libcurl to download model from an URL" OFF)
@@ -277,6 +278,11 @@ if (NOT TARGET ggml)
             # Specifically to crispasr this would cause a crash when using the Java bindings.
             # resulting in a Invalid memory access error.
             target_compile_definitions(ggml-base PRIVATE _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+            # ggml-vulkan.dll pulls in vulkan-1.dll and the GPU driver; load it only when the registry asks.
+            if (MSVC AND GGML_VULKAN AND BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL)
+                target_link_options(ggml PRIVATE "/DELAYLOAD:ggml-vulkan.dll")
+                target_link_libraries(ggml PRIVATE delayimp)
+            endif()
         endif()
     endif()
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
@@ -290,6 +296,10 @@ endif()
 # idempotent with the later include in the install section.
 include(GNUInstallDirs)
 add_subdirectory(src)
+
+if (CRISPASR_BUILD_SPEECH_WORKER)
+    add_subdirectory(examples/speech-worker)
+endif()
 
 # ---------------------------------------------------------------------------
 # WASM / JS bindings (Emscripten only, all backends)
