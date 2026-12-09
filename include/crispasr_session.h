@@ -58,6 +58,10 @@ struct cohere_context;
 typedef struct cohere_context cohere_context;
 struct cohere_result;
 typedef struct cohere_result cohere_result;
+struct cohere_v2_context;
+typedef struct cohere_v2_context cohere_v2_context;
+struct cohere_v2_result;
+typedef struct cohere_v2_result cohere_v2_result;
 typedef bool (*crispasr_abort_callback)(void* user_data);
 struct whisper_context;
 typedef struct whisper_context whisper_context;
@@ -261,6 +265,20 @@ CRISPASR_SESSION_API int64_t crispasr_cohere_result_token_t0(cohere_result* r, i
 CRISPASR_SESSION_API int64_t crispasr_cohere_result_token_t1(cohere_result* r, int i);
 CRISPASR_SESSION_API float crispasr_cohere_result_token_p(cohere_result* r, int i);
 CRISPASR_SESSION_API void crispasr_cohere_result_free(cohere_result* r);
+CRISPASR_SESSION_API cohere_v2_context* crispasr_cohere_v2_init_with_gpu(const char* model_path, int n_threads,
+                                                                         int use_gpu);
+CRISPASR_SESSION_API void crispasr_cohere_v2_free(cohere_v2_context* ctx);
+CRISPASR_SESSION_API const char* crispasr_cohere_v2_backend_name(cohere_v2_context* ctx);
+CRISPASR_SESSION_API cohere_v2_result* crispasr_cohere_v2_transcribe_with_progress(
+    cohere_v2_context* ctx, const float* pcm, int n_samples, const char* language, const char* mode,
+    int word_timestamps, crispasr_abort_callback abort_callback, void* abort_callback_user_data,
+    crispasr_progress_callback progress_callback, void* progress_callback_user_data);
+CRISPASR_SESSION_API const char* crispasr_cohere_v2_result_text(cohere_v2_result* r);
+CRISPASR_SESSION_API int crispasr_cohere_v2_result_n_words(cohere_v2_result* r);
+CRISPASR_SESSION_API const char* crispasr_cohere_v2_result_word_text(cohere_v2_result* r, int i);
+CRISPASR_SESSION_API float crispasr_cohere_v2_result_word_t0(cohere_v2_result* r, int i);
+CRISPASR_SESSION_API float crispasr_cohere_v2_result_word_t1(cohere_v2_result* r, int i);
+CRISPASR_SESSION_API void crispasr_cohere_v2_result_free(cohere_v2_result* r);
 // Issue #214: set the preferred GPU backend name ("cuda", "vulkan",
 // "metal"). Call before any crispasr_session_open*. NULL or "" = auto.
 CRISPASR_SESSION_API void crispasr_set_gpu_backend(const char* name);

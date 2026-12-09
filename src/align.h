@@ -48,3 +48,12 @@ struct ctc_word_stamp {
  */
 std::vector<ctc_word_stamp> ctc_forced_align(const float* logits, int T, int V, const std::vector<std::string>& words,
                                              const std::vector<std::string>& vocab, int blank_id, float frame_dur);
+
+// One CTC label's span on the frames, [start, end) — torchaudio's merge_tokens.
+struct ctc_label_span {
+    int start;
+    int end;
+};
+
+std::vector<ctc_label_span> ctc_forced_align_labels(const float* logits, int T, int V, const std::vector<int>& labels,
+                                                    int blank_id);

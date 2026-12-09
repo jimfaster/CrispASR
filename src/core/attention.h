@@ -586,6 +586,7 @@ enum GqaMode {
     GQA_MANUAL_CONT = 0,   // reshape_4d / repeat_4d / reshape_3d + ggml_cont
     GQA_MANUAL_NOCONT = 1, // reshape_4d / repeat_4d / reshape_3d, no final cont
     GQA_NATIVE = 2,        // no expansion; flash_attn_ext handles GQA itself
+    GQA_BROADCAST = 3,     // eager mul_mat broadcasts src0 over dim 2; FA handles GQA itself
 };
 
 struct KvSelfAttnParams {
@@ -632,6 +633,7 @@ struct KvSelfAttnParams {
     // flash_attn_ext perf path for every other (non-sensitive) backend. Env
     // CRISPASR_CORE_ATTN_EAGER_F32 overrides per-run for A/B testing.
     bool eager_f32_attn = false;
+    bool eager_view_kv = false;
 };
 
 // KV-cached self-attention. Writes the new K/V into the persistent cache
@@ -884,7 +886,7 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     // per-backend Vulkan plumbing needed). Scoped to exactly the crash
     // condition so Metal/CPU and the GQA_NATIVE / MHA / quantized / F32-cache
     // paths stay bit-identical even on Vulkan.
-    const bool gqa_manual_repeat = (p.gqa_mode != GQA_NATIVE) && (grp > 1);
+    const bool gqa_manual_repeat = (p.gqa_mode != GQA_NATIVE) && (p.gqa_mode != GQA_BROADCAST) && (grp > 1);
     const bool kv_f16_repeat_on_vulkan = gqa_manual_repeat && (kv_k->type == GGML_TYPE_F16) && kv_k->buffer && [&]() {
         const char* bn = ggml_backend_buft_name(ggml_backend_buffer_get_type(kv_k->buffer));
         return bn && std::strstr(bn, "Vulkan") != nullptr;
@@ -892,11 +894,18 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     const bool want_f32_read = s_kv_read_f32 || p.force_kv_read_f32 || kv_f16_repeat_on_vulkan;
     const bool need_dequant_k = ggml_is_quantized(kv_k->type) || (want_f32_read && kv_k->type != GGML_TYPE_F32);
     const bool need_dequant_v = ggml_is_quantized(kv_v->type) || (want_f32_read && kv_v->type != GGML_TYPE_F32);
-    ggml_tensor* Kfull = need_dequant_k ? ggml_cast(ctx0, k_layer_view, GGML_TYPE_F32) : ggml_cont(ctx0, k_layer_view);
-    ggml_tensor* Vfull = need_dequant_v ? ggml_cast(ctx0, v_layer_view, GGML_TYPE_F32) : ggml_cont(ctx0, v_layer_view);
+    const bool view_kv = p.eager_view_kv && p.eager_f32_attn && !need_dequant_k && !need_dequant_v &&
+                         !gqa_manual_repeat && !std::getenv("CRISPASR_CORE_ATTN_EAGER_F32") &&
+                         !std::getenv("CRISPASR_CORE_ATTN_DUMP_FA_LAYER");
+    ggml_tensor* Kfull = need_dequant_k ? ggml_cast(ctx0, k_layer_view, GGML_TYPE_F32)
+                         : view_kv      ? k_layer_view
+                                        : ggml_cont(ctx0, k_layer_view);
+    ggml_tensor* Vfull = need_dequant_v ? ggml_cast(ctx0, v_layer_view, GGML_TYPE_F32)
+                         : view_kv      ? v_layer_view
+                                        : ggml_cont(ctx0, v_layer_view);
 
     // ---- GQA expansion ----
-    if (p.gqa_mode != GQA_NATIVE && grp > 1) {
+    if (gqa_manual_repeat) {
         ggml_tensor* K4 = ggml_reshape_4d(ctx0, Kfull, hd, Lk, 1, n_kv);
         ggml_tensor* V4 = ggml_reshape_4d(ctx0, Vfull, hd, Lk, 1, n_kv);
         K4 = ggml_repeat_4d(ctx0, K4, hd, Lk, grp, n_kv);
@@ -935,7 +944,8 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     }
 
     // ---- Permute Q to (hd, T, n_q) for flash-attn ----
-    Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
+    Q = (view_kv && T == 1 && ggml_is_contiguous(Q)) ? ggml_reshape_3d(ctx0, Q, hd, 1, n_q)
+                                                     : ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
 
     // ---- Attention: flash by default, or explicit eager (CRISPASR_CORE_ATTN_EAGER_F32
     // =1). The eager path is the full-scores softmax llama.cpp uses for LM decode:
@@ -963,7 +973,8 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
         // Match flash_attn_ext's (hd, n_q, T) = [d, head, query] layout so the shared
         // reshape_2d(hd*n_q, T) below packs [head,query] correctly (else it scrambles
         // heads with queries — cos -0.05).
-        attn = ggml_cont(ctx0, ggml_permute(ctx0, attn, 0, 2, 1, 3)); // (hd, n_q, T)
+        attn = (view_kv && T == 1) ? ggml_reshape_3d(ctx0, attn, hd, n_q, 1)
+                                   : ggml_cont(ctx0, ggml_permute(ctx0, attn, 0, 2, 1, 3)); // (hd, n_q, T)
     } else {
         attn = ggml_flash_attn_ext(ctx0, Q, Kfull, Vfull, causal_mask, p.attn_scale, /*max_bias*/ 0.0f,
                                    /*logit_softcap*/ 0.0f);

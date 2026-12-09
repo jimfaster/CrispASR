@@ -104,6 +104,10 @@
 #include "cohere.h"
 #define CA_HAVE_COHERE 1
 #endif
+#if __has_include("cohere_v2.h")
+#include "cohere_v2.h"
+#define CA_HAVE_COHERE_V2 1
+#endif
 #if __has_include("granite_speech.h")
 #include "granite_speech.h"
 #define CA_HAVE_GRANITE 1
@@ -1499,6 +1503,72 @@ CA_EXPORT void crispasr_cohere_result_free(cohere_result* r) {
 }
 
 #endif // CA_HAVE_COHERE
+
+#ifdef CA_HAVE_COHERE_V2
+
+static void ensure_dynamic_backends_loaded();
+
+CA_EXPORT cohere_v2_context* crispasr_cohere_v2_init_with_gpu(const char* model_path, int n_threads, int use_gpu) {
+    if (!model_path)
+        return nullptr;
+    if (use_gpu)
+        ensure_dynamic_backends_loaded();
+    cohere_v2_context_params p = cohere_v2_context_default_params();
+    p.n_threads = n_threads > 0 ? n_threads : 4;
+    p.use_gpu = use_gpu != 0;
+    p.verbosity = 0;
+    p.word_timestamps = true;
+    return cohere_v2_init_from_file(model_path, p);
+}
+
+CA_EXPORT void crispasr_cohere_v2_free(cohere_v2_context* ctx) {
+    if (ctx)
+        cohere_v2_free(ctx);
+}
+
+CA_EXPORT const char* crispasr_cohere_v2_backend_name(cohere_v2_context* ctx) {
+    return cohere_v2_backend_name(ctx);
+}
+
+CA_EXPORT cohere_v2_result* crispasr_cohere_v2_transcribe_with_progress(
+    cohere_v2_context* ctx, const float* pcm, int n_samples, const char* language, const char* mode,
+    int word_timestamps, crispasr_abort_callback abort_callback, void* abort_callback_user_data,
+    crispasr_progress_callback progress_callback, void* progress_callback_user_data) {
+    if (!ctx || !pcm || n_samples <= 0)
+        return nullptr;
+    cohere_v2_set_abort_callback(ctx, abort_callback, abort_callback_user_data);
+    cohere_v2_result* result = cohere_v2_transcribe_with_progress(ctx, pcm, n_samples, language, mode,
+                                                                  word_timestamps != 0, progress_callback,
+                                                                  progress_callback_user_data);
+    cohere_v2_set_abort_callback(ctx, nullptr, nullptr);
+    return result;
+}
+
+CA_EXPORT const char* crispasr_cohere_v2_result_text(cohere_v2_result* r) {
+    return (r && r->text) ? r->text : "";
+}
+
+CA_EXPORT int crispasr_cohere_v2_result_n_words(cohere_v2_result* r) {
+    return r ? r->n_words : 0;
+}
+
+CA_EXPORT const char* crispasr_cohere_v2_result_word_text(cohere_v2_result* r, int i) {
+    return (r && r->words && i >= 0 && i < r->n_words && r->words[i].text) ? r->words[i].text : "";
+}
+
+CA_EXPORT float crispasr_cohere_v2_result_word_t0(cohere_v2_result* r, int i) {
+    return (r && r->words && i >= 0 && i < r->n_words) ? r->words[i].t0 : 0.0f;
+}
+
+CA_EXPORT float crispasr_cohere_v2_result_word_t1(cohere_v2_result* r, int i) {
+    return (r && r->words && i >= 0 && i < r->n_words) ? r->words[i].t1 : 0.0f;
+}
+
+CA_EXPORT void crispasr_cohere_v2_result_free(cohere_v2_result* r) {
+    cohere_v2_result_free(r);
+}
+
+#endif // CA_HAVE_COHERE_V2
 
 #ifdef CA_HAVE_NEMOTRON
 
