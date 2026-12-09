@@ -1538,7 +1538,7 @@ ggml_tensor* batch_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* g
         ggml_tensor* Vc = ggml_view_4d(g, vb, hd, Lk, nkv, B, n1, n2, n3, vo);
         ggml_tensor* Qp = ggml_cont(g, ggml_permute(g, Q, 0, 2, 1, 3)); // (hd, T, H, B)
         ggml_tensor* sc = ggml_mul_mat(g, Kc, Qp);                      // (Lk, T, H, B)
-        ggml_prec_set_acc(sc, GGML_PREC_F32);
+        ggml_mul_mat_set_prec(sc, GGML_PREC_F32);
         sc = ggml_soft_max_ext(g, sc, mask, scale, 0.0f);
         ggml_tensor* Vt = ggml_cont(g, ggml_transpose(g, Vc)); // (Lk, hd, nkv, B)
         ggml_tensor* o = ggml_mul_mat(g, Vt, sc);              // (hd, T, H, B)
@@ -1549,7 +1549,7 @@ ggml_tensor* batch_forward(cohere_v2_context* c, ggml_context* g, ggml_cgraph* g
         ggml_tensor* q = rms(g, ggml_reshape_4d(g, ggml_mul_mat(g, D.cq_w, h), hd, H, T, B), D.cq_norm, eps);
         q = ggml_cont(g, ggml_permute(g, q, 0, 2, 1, 3)); // (hd, T, H, B)
         ggml_tensor* cs = ggml_mul_mat(g, bt.ck[il], q);  // (Tmax, T, H, B)
-        ggml_prec_set_acc(cs, GGML_PREC_F32);
+        ggml_mul_mat_set_prec(cs, GGML_PREC_F32);
         cs = ggml_soft_max_ext(g, cs, xmask, scale, 0.0f);
         ggml_tensor* co = ggml_mul_mat(g, bt.cvt[il], cs); // (hd, T, H, B)
         co = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, co, 0, 2, 1, 3)), hd * H, T * B);
