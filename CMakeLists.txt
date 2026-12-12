@@ -112,6 +112,7 @@ option(CRISPASR_ALL_WARNINGS_3RD_PARTY "crispasr: enable all compiler warnings i
 # build
 option(CRISPASR_FATAL_WARNINGS  "crispasr: enable -Werror flag"               OFF)
 option(CRISPASR_USE_SYSTEM_GGML "crispasr: use system-installed GGML library" OFF)
+option(CRISPASR_SLIM_ASR        "crispasr: build slim ASR library (Whisper+Silero, Parakeet, Cohere v2, TitaNet, CLD3 only)" OFF)
 
 # sanitizers
 option(CRISPASR_SANITIZE_THREAD    "crispasr: enable thread sanitizer"    OFF)
@@ -357,7 +358,9 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/crispasr.pc"
 # (cli/server/tests) links it.
 add_subdirectory(glint EXCLUDE_FROM_ALL)
 
-add_subdirectory(crisp_audio)
+if (NOT CRISPASR_SLIM_ASR)
+    add_subdirectory(crisp_audio)
+endif()
 
 if (CRISPASR_BUILD_TESTS AND NOT CMAKE_JS_VERSION)
     include(CTest)

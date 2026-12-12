@@ -13,6 +13,8 @@
 // across all four consumers above.
 
 #include "crispasr_session.h"
+#include "ggml-backend.h"
+#ifndef CRISPASR_SLIM_ASR
 #include "core/win_compat.h"
 #include "core/bpe.h"
 #include "core/asr_segment_group.h" // issue #257: output-segment grouping (parakeet --chunk-seconds)
@@ -22,6 +24,7 @@
 #include "parakeet_orchestrate.h"   // improvements Phase 1: shared parakeet transcribe orchestration
 #include "core/gpu_backend_pref.h"  // crispasr_set_gpu_backend_pref (#214)
 #include "core/audio_resample.h"    // Sidon S2S input-rate conversion
+#endif
 
 #include <atomic>
 #include <climits> // INT_MIN (parakeet att_context_* sentinels) — issue #257
@@ -38,13 +41,14 @@
 #include <vector>
 
 #include "crispasr.h"
+#include "text_lid_dispatch.h"        // Text-LID backend-agnostic façade (CLD3 + fastText)
+#ifndef CRISPASR_SLIM_ASR
 #include "crispasr_vad.h"     // VAD slicing + stitching (shared with CLI)
 #include "crispasr_diarize.h" // Speaker diarization (shared with CLI)
 #include "crispasr_lid.h"     // Language identification (shared with CLI)
 #if defined(CRISPASR_RNNOISE)
 #include "crispasr_enhance.h" // RNNoise audio enhancement (shared with CLI)
 #endif
-#include "text_lid_dispatch.h"        // Text-LID backend-agnostic façade (CLD3 + fastText)
 #include "crispasr_aligner.h"         // CTC / forced-aligner word timings (shared with CLI)
 #include "crispasr_cache.h"           // HF download + filesystem cache (shared with CLI)
 #include "crispasr_model_registry.h"  // Known-model lookup (shared with CLI)
@@ -56,6 +60,7 @@
 #include "core/crispasr_c2pa.h"       // C2PA Content Credentials signing (shared with CLI; #260)
 #include "core/crispasr_wav_writer.h" // WAV container + AI-provenance INFO tag (interop floor)
 #include "grammar-parser.h"           // GBNF parser for grammar-constrained sampling
+#endif
 // Non-Whisper backend headers. Each of these lives in `src/` and is built as
 // its own shared library — we link them into libwhisper privately so Dart
 // only has to open one library to reach every backend. Any missing header
@@ -64,6 +69,7 @@
 #include "parakeet.h"
 #define CA_HAVE_PARAKEET 1
 #endif
+#ifndef CRISPASR_SLIM_ASR
 #if __has_include("nemotron.h")
 #include "nemotron.h"
 #define CA_HAVE_NEMOTRON 1
@@ -104,10 +110,12 @@
 #include "cohere.h"
 #define CA_HAVE_COHERE 1
 #endif
+#endif // !CRISPASR_SLIM_ASR
 #if __has_include("cohere_v2.h")
 #include "cohere_v2.h"
 #define CA_HAVE_COHERE_V2 1
 #endif
+#ifndef CRISPASR_SLIM_ASR
 #if __has_include("granite_speech.h")
 #include "granite_speech.h"
 #define CA_HAVE_GRANITE 1
@@ -380,15 +388,20 @@
 #include "pcs.h"
 #define CA_HAVE_PCS 1
 #endif
+#endif // !CRISPASR_SLIM_ASR
 #if __has_include("titanet.h")
 #include "titanet.h"
+#ifndef CRISPASR_SLIM_ASR
 #include "speaker_db.h"
+#endif
 #define CA_HAVE_TITANET 1
 #endif
+#ifndef CRISPASR_SLIM_ASR
 #include "crispasr_speaker_cluster.h"
 #include "crispasr_speaker_embedder.h"
 #include "crispasr_diarize_internal.h"
 #include "pyannote_seg.h"
+#endif
 
 // CA_EXPORT decorates every C-ABI definition in this file. It MUST expand
 // to the same linkage attributes that `CRISPASR_API` (from
@@ -795,6 +808,7 @@ CA_EXPORT int crispasr_vad_segments(const char* vad_model_path, const float* pcm
     return n;
 }
 
+#ifndef CRISPASR_SLIM_ASR
 // Dispatcher-backed VAD slicing. Unlike crispasr_vad_segments above, this
 // routes through crispasr_compute_vad_slices so GGUF VAD backends such as
 // Whisper-VAD-EncDec, FireRedVAD, and MarbleNet use the same path as the CLI.
@@ -857,12 +871,14 @@ CA_EXPORT int crispasr_vad_slices(const char* vad_model_path, const float* pcm, 
     *out_spans = buf;
     return n;
 }
+#endif // !CRISPASR_SLIM_ASR
 
 CA_EXPORT void crispasr_vad_free(float* spans) {
     if (spans)
         std::free(spans);
 }
 
+#ifndef CRISPASR_SLIM_ASR
 // =========================================================================
 // LCS chunk-boundary deduplication
 // =========================================================================
@@ -1308,6 +1324,8 @@ CA_EXPORT void crispasr_stream_set_live_decode(crispasr_stream* s, int enabled) 
 // Parakeet (nvidia/parakeet-tdt-0.6b-v3) — C-ABI wrappers for Dart
 // =========================================================================
 //
+#endif // !CRISPASR_SLIM_ASR
+
 // Parakeet's C API already has clean C linkage (see parakeet.h), but Dart
 // FFI can't deal with the returned `parakeet_result *` whose fields
 // include `parakeet_token_data[]` and `parakeet_word_data[]` by value.
@@ -1570,6 +1588,7 @@ CA_EXPORT void crispasr_cohere_v2_result_free(cohere_v2_result* r) {
 
 #endif // CA_HAVE_COHERE_V2
 
+#ifndef CRISPASR_SLIM_ASR
 #ifdef CA_HAVE_NEMOTRON
 
 // Forward decl — the lazy dynamic-plugin loader is defined further down (next
@@ -1814,6 +1833,7 @@ static thread_local bool g_open_flash_attn_tls = true;
 static thread_local int g_open_n_gpu_layers_tls = -1;
 static thread_local float g_open_temperature_tls = 0.0f;
 static thread_local uint64_t g_open_seed_tls = 0;
+#endif // !CRISPASR_SLIM_ASR
 
 // CLI entry points load dynamic GGML plugins during startup, but direct C ABI
 // consumers (Python, Dart, Rust, Go) have no CLI main(). Load them lazily on
@@ -1824,6 +1844,7 @@ static void ensure_dynamic_backends_loaded() {
     std::call_once(g_dynamic_backends_once, []() { ggml_backend_load_all(); });
 }
 
+#ifndef CRISPASR_SLIM_ASR
 // Defined ahead of crispasr_session so the session can hold its own
 // streamed-segment polling buffer (see the Dart FFI polling API below).
 struct crispasr_session_seg {
@@ -7419,6 +7440,7 @@ CA_EXPORT int crispasr_enhance_audio_rnnoise(const float* in_pcm, int32_t n_samp
     return -2; // RNNoise not compiled on this platform
 #endif
 }
+#endif // !CRISPASR_SLIM_ASR
 
 // ---------------------------------------------------------------------------
 // Text-LID (P13.5 Phase 7 — downstream consumers' text-LID needs).
@@ -7481,6 +7503,7 @@ CA_EXPORT int crispasr_text_detect_language(const char* text, const char* model_
     return 0;
 }
 
+#ifndef CRISPASR_SLIM_ASR
 // ---------------------------------------------------------------------------
 // CTC / forced-aligner word timings (shared across all 4 consumers).
 //
@@ -11384,6 +11407,7 @@ CA_EXPORT int crispasr_session_detect_language(crispasr_session* s, const float*
         *out_prob = lid_out.confidence;
     return 0;
 }
+#endif // !CRISPASR_SLIM_ASR
 
 // =========================================================================
 // Speaker verification — TitaNet + speaker profile DB
@@ -11409,6 +11433,7 @@ CA_EXPORT float crispasr_titanet_cosine_sim(const float* a, const float* b, int3
     return titanet_cosine_sim(a, b, dim);
 }
 
+#ifndef CRISPASR_SLIM_ASR
 // Open a speaker profile db for CLOSED-ROSTER matching (issue #266).
 // `expected_names_csv` is the comma-separated list of enrolled participants
 // the caller asserts are present in the audio being processed — the loaded
@@ -11491,9 +11516,11 @@ CA_EXPORT int32_t crispasr_speaker_db_enroll(const char* dir_path, const char* n
                     "  attestation. Use crispasr_speaker_db_enroll2(dir, name, emb, dim, consent_attested)\n");
     return 2;
 }
+#endif // !CRISPASR_SLIM_ASR
 
 #endif // CA_HAVE_TITANET
 
+#ifndef CRISPASR_SLIM_ASR
 // =========================================================================
 // Pluggable speaker embedder, agglomerative clustering, and pyannote-seg
 // cache (issue #107 P6 — pipeline primitives so every language binding
@@ -11619,3 +11646,4 @@ CA_EXPORT int32_t crispasr_pyannote_cache_apply_abi(const void* cache, int64_t s
         segs[i].speaker = lib_segs[i].speaker;
     return 0;
 }
+#endif // !CRISPASR_SLIM_ASR

@@ -3,7 +3,7 @@ if (WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
     # _USE_MATH_DEFINES is set globally in the top-level CMakeLists.txt
 
-    if (BUILD_SHARED_LIBS)
+    if (BUILD_SHARED_LIBS AND NOT CRISPASR_SLIM_ASR)
         set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
     endif()
 endif()
@@ -104,6 +104,15 @@ endif()
 
 # crispasr-lib (formerly whisper)
 
+if (CRISPASR_SLIM_ASR)
+    add_library(crispasr-lib
+                ../include/crispasr.h
+                crispasr-arch.h
+                crispasr.cpp
+                crispasr_c_api.cpp
+                )
+    target_compile_definitions(crispasr-lib PRIVATE CRISPASR_SLIM_ASR=1)
+else()
 add_library(crispasr-lib
             ../include/crispasr.h
             crispasr-arch.h
@@ -212,13 +221,14 @@ if (NOT MSVC)
             COMPILE_FLAGS "-Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-unused-function -Wno-unused-variable"
     )
 endif()
+endif() # !CRISPASR_SLIM_ASR
 add_library(whisper ALIAS crispasr-lib)
 
 # miniaudio.h on Apple includes <AVFoundation/AVFoundation.h> which
 # contains ObjC syntax (@class, @protocol). When compiling as pure
 # C++ this fails on visionOS/tvOS/iOS xcframework builds. Setting the
 # source language to OBJCXX lets clang accept the ObjC headers.
-if(APPLE)
+if(APPLE AND NOT CRISPASR_SLIM_ASR)
     set_source_files_properties(crispasr_audio.cpp crispasr_mic.cpp crispasr_speaker.cpp
         PROPERTIES LANGUAGE OBJCXX)
 endif()
@@ -236,7 +246,9 @@ target_include_directories(crispasr-lib PUBLIC . ../include)
 
 # C2PA (Content Credentials) signing in the core C API — so wasm / bindings /
 # server get provenance too, not just the CLI. No-op when C2PA isn't available.
-crispasr_enable_c2pa(crispasr-lib)
+if (NOT CRISPASR_SLIM_ASR)
+    crispasr_enable_c2pa(crispasr-lib)
+endif()
 
 # Native pure-C++ C2PA signer (uECC ES256 + hand-built CBOR/JUMBF/COSE). Small,
 # permissively licensed (BSD-2 micro-ecc), zero external deps — always compiled
@@ -244,7 +256,7 @@ crispasr_enable_c2pa(crispasr-lib)
 # c2pa-rs Rust lib. Built as its own C++17 static lib so the C++11 crispasr-lib
 # language contract is untouched. Set CRISPASR_NO_C2PA_NATIVE=ON to opt out.
 option(CRISPASR_NO_C2PA_NATIVE "Disable the built-in pure-C++ C2PA WAV signer" OFF)
-if (CRISPASR_NO_C2PA_NATIVE)
+if (CRISPASR_NO_C2PA_NATIVE OR CRISPASR_SLIM_ASR)
     target_compile_definitions(crispasr-lib PUBLIC CRISPASR_NO_C2PA_NATIVE)
 else()
     # Sources vendored from the standalone c2pa-audio repo (git submodule).
@@ -286,7 +298,7 @@ target_compile_features   (crispasr-lib PUBLIC ${CRISPASR_LIB_CXX_STANDARD}) # d
 option(CRISPASR_OPUS       "Decode .opus (Ogg/Opus) via libopus + opusfile" ON)
 option(CRISPASR_OPUS_FETCH "Skip system pkg-config; build opus/ogg/opusfile statically via FetchContent" OFF)
 
-if (CRISPASR_OPUS)
+if (CRISPASR_OPUS AND NOT CRISPASR_SLIM_ASR)
     set(_crispasr_opus_ok OFF)
 
     if (NOT CRISPASR_OPUS_FETCH)
@@ -421,7 +433,7 @@ endif()
 option(CRISPASR_AMR       "Decode AMR-NB/WB via opencore-amr" ON)
 option(CRISPASR_AMR_FETCH "Skip system pkg-config; build opencore-amr statically via FetchContent" OFF)
 
-if (CRISPASR_AMR)
+if (CRISPASR_AMR AND NOT CRISPASR_SLIM_ASR)
     set(_crispasr_amr_ok OFF)
 
     if (NOT CRISPASR_AMR_FETCH)
@@ -604,28 +616,32 @@ if (CRISPASR_EXTRA_FLAGS)
 endif()
 
 find_package(Threads REQUIRED)
-target_link_libraries(crispasr-lib PUBLIC ggml Threads::Threads audioseal crispasr-core snac ${CMAKE_DL_LIBS})
+if (CRISPASR_SLIM_ASR)
+    target_link_libraries(crispasr-lib PUBLIC ggml Threads::Threads crispasr-core ${CMAKE_DL_LIBS})
+else()
+    target_link_libraries(crispasr-lib PUBLIC ggml Threads::Threads audioseal crispasr-core snac ${CMAKE_DL_LIBS})
 
-# glint — in-tree clean-room codec suite. crispasr_audio.cpp uses its AAC-LC
-# decoder for cross-platform raw-ADTS (.aac) input (glint target is defined
-# later via add_subdirectory(glint); CMake resolves the link at generate time).
-# PUBLIC so every consumer (CLI, server, bindings) inherits the static link.
-target_link_libraries(crispasr-lib PUBLIC glint)
+    # glint — in-tree clean-room codec suite. crispasr_audio.cpp uses its AAC-LC
+    # decoder for cross-platform raw-ADTS (.aac) input (glint target is defined
+    # later via add_subdirectory(glint); CMake resolves the link at generate time).
+    # PUBLIC so every consumer (CLI, server, bindings) inherits the static link.
+    target_link_libraries(crispasr-lib PUBLIC glint)
 
-# `crispasr_cache.cpp` calls WinHTTP for HF auto-download on Windows. MSVC
-# auto-links winhttp.lib via `#pragma comment(lib, "winhttp.lib")` inside
-# the .cpp, but MinGW / GCC ignore that pragma — so any downstream test or
-# executable that links libcrispasr.a (and therefore pulls in
-# crispasr_cache.cpp.obj) needs winhttp on its link line. Propagate it as
-# PUBLIC here so every consumer transitively picks it up, and individual
-# tests don't have to remember to add it. Mirrors how Threads::Threads
-# already flows through.
-if (WIN32)
-    # mfplat/mfreadwrite/mfuuid: Media Foundation AAC decoder in crispasr_audio.cpp
-    # ole32: CoInitializeEx for MF
-    # (winhttp for crispasr_cache.cpp now flows from crispasr-core — it moved there.)
-    # MSVC auto-links via #pragma comment(lib,...) but MinGW/Clang/lld ignores those.
-    target_link_libraries(crispasr-lib PUBLIC mfplat mfreadwrite mfuuid ole32)
+    # `crispasr_cache.cpp` calls WinHTTP for HF auto-download on Windows. MSVC
+    # auto-links winhttp.lib via `#pragma comment(lib, "winhttp.lib")` inside
+    # the .cpp, but MinGW / GCC ignore that pragma — so any downstream test or
+    # executable that links libcrispasr.a (and therefore pulls in
+    # crispasr_cache.cpp.obj) needs winhttp on its link line. Propagate it as
+    # PUBLIC here so every consumer transitively picks it up, and individual
+    # tests don't have to remember to add it. Mirrors how Threads::Threads
+    # already flows through.
+    if (WIN32)
+        # mfplat/mfreadwrite/mfuuid: Media Foundation AAC decoder in crispasr_audio.cpp
+        # ole32: CoInitializeEx for MF
+        # (winhttp for crispasr_cache.cpp now flows from crispasr-core — it moved there.)
+        # MSVC auto-links via #pragma comment(lib,...) but MinGW/Clang/lld ignores those.
+        target_link_libraries(crispasr-lib PUBLIC mfplat mfreadwrite mfuuid ole32)
+    endif()
 endif()
 
 if (ANDROID AND CRISPASR_MEDIA_NDK)
@@ -676,6 +692,7 @@ macro(crispasr_prefer_cblas)
     endif()
 endmacro()
 
+if (NOT CRISPASR_SLIM_ASR)
 # Cohere Transcribe library (Conformer encoder + transformer decoder)
 add_library(cohere STATIC
             cohere-arch.h
@@ -800,6 +817,7 @@ target_link_libraries     (canary_ctc PUBLIC ggml ggml-base Threads::Threads cri
 if(NOT MSVC)
     target_compile_options(canary_ctc PRIVATE -O3)
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # Cohere Transcribe 2 / Nano (cohere_asr_v2) — FastConformer (RoPE, RMSNorm,
@@ -817,6 +835,7 @@ if(NOT MSVC)
     target_compile_options(cohere_v2 PRIVATE -O3)
 endif()
 
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # LFM2 Audio — LiquidAI LFM2.5-Audio-1.5B-JP (FastConformer enc + LFM2 hybrid
 # conv+attention backbone + depthformer). ASR + TTS in one model.
@@ -840,6 +859,7 @@ if(GGML_CUDA)
     target_compile_definitions(lfm2_audio PRIVATE GGML_USE_CUDA)
     target_link_libraries(lfm2_audio PUBLIC ggml-cuda)
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # OpenMP — optional shared dependency for parallelisable hot loops in the
@@ -857,49 +877,63 @@ find_package(OpenMP QUIET)
 # (gguf_loader, ffn, attention, greedy_decode) will land here in
 # subsequent commits as we peel off more duplicated patterns.
 # ---------------------------------------------------------------------------
-add_library(crispasr-core STATIC
-            core/mel.h
-            core/mel.cpp
-            core/ffn.h
-            core/attention.h
-            core/greedy_decode.h
-            core/gguf_loader.h
-            core/gguf_loader.cpp
-            core/rvq.h
-            core/rvq.cpp
-            # F5-TTS Chinese g2p (#294): jieba-min + pypinyin TONE3 + sandhi.
-            core/pinyin_g2p.h
-            core/pinyin_g2p.cpp
-            core/kaldi_fbank.h
-            core/kaldi_fbank.cpp
-            # Speaker-count estimation + spectral clustering (#324). Lives in
-            # crispasr-core because both the diarizer and its unit tests use it
-            # and it depends on nothing but the standard library.
-            core/spectral_diarize.h
-            core/spectral_diarize.cpp
-            core/diarize_smooth.h
-            core/diarize_smooth.cpp
-            core/foxnose_pipeline.h
-            core/foxnose_pipeline.cpp
-            core/audio_resample.h
-            core/audio_resample.cpp
-            # Importance-matrix (imatrix) activation-stats collector. Lives in
-            # crispasr-core because backends call crispasr_imatrix_install()
-            # from their decode-sched setup, so the symbol must resolve
-            # wherever a backend static lib is linked (not just crispasr-lib).
-            # No-op unless CRISPASR_IMATRIX_OUT is set (see docs/quantize.md).
-            crispasr_imatrix.h
-            crispasr_imatrix.cpp
-            # HF download + filesystem cache. Lives HERE (not crispasr-lib) for
-            # the same reason as imatrix: backend static libs call it — kokoro's
-            # phonemizer.cpp uses crispasr_cache::ensure_cached_file (#316 CMUdict
-            # auto-download) and links only crispasr-core, so a static build must
-            # find the symbol in the leaf lib, not the higher crispasr-lib (#316).
-            crispasr_cache.h
-            crispasr_cache.cpp
-            )
+if (CRISPASR_SLIM_ASR)
+    add_library(crispasr-core STATIC
+                core/mel.h
+                core/mel.cpp
+                core/ffn.h
+                core/attention.h
+                core/greedy_decode.h
+                core/gguf_loader.h
+                core/gguf_loader.cpp
+                crispasr_imatrix.h
+                crispasr_imatrix.cpp
+                )
+else()
+    add_library(crispasr-core STATIC
+                core/mel.h
+                core/mel.cpp
+                core/ffn.h
+                core/attention.h
+                core/greedy_decode.h
+                core/gguf_loader.h
+                core/gguf_loader.cpp
+                core/rvq.h
+                core/rvq.cpp
+                # F5-TTS Chinese g2p (#294): jieba-min + pypinyin TONE3 + sandhi.
+                core/pinyin_g2p.h
+                core/pinyin_g2p.cpp
+                core/kaldi_fbank.h
+                core/kaldi_fbank.cpp
+                # Speaker-count estimation + spectral clustering (#324). Lives in
+                # crispasr-core because both the diarizer and its unit tests use it
+                # and it depends on nothing but the standard library.
+                core/spectral_diarize.h
+                core/spectral_diarize.cpp
+                core/diarize_smooth.h
+                core/diarize_smooth.cpp
+                core/foxnose_pipeline.h
+                core/foxnose_pipeline.cpp
+                core/audio_resample.h
+                core/audio_resample.cpp
+                # Importance-matrix (imatrix) activation-stats collector. Lives in
+                # crispasr-core because backends call crispasr_imatrix_install()
+                # from their decode-sched setup, so the symbol must resolve
+                # wherever a backend static lib is linked (not just crispasr-lib).
+                # No-op unless CRISPASR_IMATRIX_OUT is set (see docs/quantize.md).
+                crispasr_imatrix.h
+                crispasr_imatrix.cpp
+                # HF download + filesystem cache. Lives HERE (not crispasr-lib) for
+                # the same reason as imatrix: backend static libs call it — kokoro's
+                # phonemizer.cpp uses crispasr_cache::ensure_cached_file (#316 CMUdict
+                # auto-download) and links only crispasr-core, so a static build must
+                # find the symbol in the leaf lib, not the higher crispasr-lib (#316).
+                crispasr_cache.h
+                crispasr_cache.cpp
+                )
+endif()
 target_include_directories(crispasr-core PUBLIC . ../include)
-if (WIN32)
+if (WIN32 AND NOT CRISPASR_SLIM_ASR)
     # crispasr_cache.cpp's HF auto-download uses WinHTTP. MSVC auto-links via
     # #pragma comment(lib,"winhttp.lib"); MinGW/Clang/lld ignore that, so link it
     # explicitly here now that crispasr_cache lives in crispasr-core. PUBLIC so any
@@ -961,6 +995,7 @@ if(CRISPASR_MEL_BLAS AND NOT MSVC)
     endif()
 endif()
 
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # snac — Standalone SNAC 24 kHz codec decoder (shared by orpheus, mini-omni2)
 # ---------------------------------------------------------------------------
@@ -1140,6 +1175,7 @@ if(GGML_CUDA)
     target_compile_definitions(wespeaker PRIVATE GGML_USE_CUDA)
     target_link_libraries(wespeaker PUBLIC ggml-cuda)
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # Parakeet TDT — nvidia/parakeet-tdt-0.6b-v3 (FastConformer encoder + TDT decoder)
@@ -1174,6 +1210,7 @@ if(APPLE)
     target_compile_definitions(parakeet PRIVATE HAVE_ACCELERATE ACCELERATE_NEW_LAPACK)
 endif()
 
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # Qwen3-ASR — Qwen/Qwen3-ASR-0.6B (Whisper-style audio encoder + Qwen3 LLM)
 # ---------------------------------------------------------------------------
@@ -1828,6 +1865,7 @@ if(NOT MSVC)
         target_link_libraries(ecapa-lid PUBLIC OpenMP::OpenMP_CXX)
     endif()
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # titanet — TitaNet-Large speaker verification + speaker profile DB
@@ -1846,6 +1884,7 @@ if(APPLE)
     target_compile_definitions(titanet PRIVATE HAVE_ACCELERATE ACCELERATE_NEW_LAPACK)
 endif()
 
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # vibevoice — Microsoft VibeVoice-ASR (σ-VAE tokenizers + Qwen2 LM)
 # ---------------------------------------------------------------------------
@@ -2329,6 +2368,7 @@ set_target_properties(firered-lid PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(firered-lid PUBLIC .)
 target_compile_features   (firered-lid PUBLIC cxx_std_17)
 target_link_libraries     (firered-lid PUBLIC firered-asr crispasr-core ggml ggml-base ggml-cpu)
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # crisp_lid — shared text LID library (fastText + CLD3).
@@ -2338,6 +2378,7 @@ if(NOT TARGET crisp_lid)
                      ${CMAKE_BINARY_DIR}/crisp_lid)
 endif()
 
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # firered-asr — FireRedASR2-AED (FireRedTeam/FireRedASR2-AED)
 # ---------------------------------------------------------------------------
@@ -2472,6 +2513,7 @@ if(NOT TARGET crisp_punc)
         target_compile_options(pcs PRIVATE -O3)
     endif()
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # ctc-align — CTC forced alignment (Viterbi DP, CPU-only, no ggml dependency)
@@ -2483,6 +2525,8 @@ target_compile_features   (ctc-align PUBLIC cxx_std_17)
 if(NOT MSVC)
     target_compile_options(ctc-align PRIVATE -O3)
 endif()
+
+if (NOT CRISPASR_SLIM_ASR)
 # ---------------------------------------------------------------------------
 # htdemucs — HTDemucs source separation (Meta Demucs v4)
 # ---------------------------------------------------------------------------
@@ -2642,6 +2686,7 @@ if(CRISPASR_BUILD_MBR_PROBE)
     add_executable(mbr-diff-probe ${CMAKE_CURRENT_SOURCE_DIR}/../tools/mbr_diff_probe.cpp)
     target_link_libraries(mbr-diff-probe PRIVATE mel-band-roformer)
 endif()
+endif() # !CRISPASR_SLIM_ASR
 
 # ---------------------------------------------------------------------------
 # Multi-backend linkage (consumed by CLI + Dart + Python + Rust)
