@@ -172,7 +172,7 @@ struct Decoder {
         if (jctx)
             ggml_free(jctx);
     }
-    bool active() const { return pgf != nullptr; }
+    bool active() const { return pgf != nullptr && jgf != nullptr; }
 };
 
 // Build both persistent graphs. Returns true on success (Decoder::active()).
@@ -206,8 +206,9 @@ static inline bool decoder_init(Decoder& d, ggml_backend_t backend, ggml_tensor*
     for (ggml_tensor* t : {d.p_h0o, d.p_c0o, d.p_h1o, d.p_c1o})
         ggml_build_forward_expand(d.pgf, t);
     d.palloc = ggml_gallocr_new(buft);
-    if (!ggml_gallocr_alloc_graph(d.palloc, d.pgf))
+    if (!d.palloc || !ggml_gallocr_alloc_graph(d.palloc, d.pgf)) {
         return false;
+    }
 
     // joint graph
     d.jctx = ggml_init({ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true});
@@ -222,8 +223,10 @@ static inline bool decoder_init(Decoder& d, ggml_backend_t backend, ggml_tensor*
     d.jgf = ggml_new_graph(d.jctx);
     ggml_build_forward_expand(d.jgf, d.j_lg);
     d.jalloc = ggml_gallocr_new(buft);
-    if (!ggml_gallocr_alloc_graph(d.jalloc, d.jgf))
+    if (!d.jalloc || !ggml_gallocr_alloc_graph(d.jalloc, d.jgf)) {
+        d.jgf = nullptr;
         return false;
+    }
     return true;
 }
 

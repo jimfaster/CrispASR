@@ -259,12 +259,15 @@ struct parakeet_context {
     parakeet_joint_weights joint_w;
 
     // Decode graphs run on their own processor backend and thread pool, over
-    // plain-float tensors that alias the host weight caches above.
+    // compact CPU-resident weight tensors (zero-copy aliased on CPU, raw-copied
+    // once into decode_buf on GPU) with F32 biases.
     ggml_backend_t decode_backend = nullptr;
     ggml_threadpool_t decode_pool = nullptr;
     ggml_context* decode_ctx = nullptr;
+    ggml_backend_buffer_t decode_buf = nullptr;
     parakeet_predictor decode_pred;
     parakeet_joint decode_joint;
+    std::vector<float> decode_enc_b;
 
     int n_threads = 4;
     parakeet_abort_callback abort_callback = nullptr;
@@ -1617,44 +1620,134 @@ struct parakeet_emitted_token {
 static void parakeet_init_decode_backend(parakeet_context* ctx) {
     if (ctx->decode_backend)
         return;
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
 
     int threads = ctx->n_threads;
     if (const char* e = crispasr_env::get("CRISPASR_PARAKEET_DECODE_THREADS"))
         threads = std::max(1, atoi(e));
     ctx->decode_backend = ggml_backend_cpu_init();
+    if (!ctx->decode_backend)
+        return;
     ggml_threadpool_params pool_params = ggml_threadpool_params_default(threads);
     ctx->decode_pool = ggml_threadpool_new(&pool_params);
     ggml_backend_cpu_set_threadpool(ctx->decode_backend, ctx->decode_pool);
     ggml_backend_cpu_set_n_threads(ctx->decode_backend, threads);
 
-    ctx->decode_ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
-    auto wrap = [&](ggml_tensor* like, std::vector<float>& host) {
-        ggml_tensor* t = ggml_new_tensor(ctx->decode_ctx, GGML_TYPE_F32, ggml_n_dims(like), like->ne);
-        t->data = host.data();
-        return t;
+    auto fail = [&]() {
+        if (ctx->decode_ctx) {
+            ggml_free(ctx->decode_ctx);
+            ctx->decode_ctx = nullptr;
+        }
+        if (ctx->decode_pool) {
+            ggml_backend_cpu_set_threadpool(ctx->decode_backend, nullptr);
+            ggml_threadpool_free(ctx->decode_pool);
+            ctx->decode_pool = nullptr;
+        }
+        if (ctx->decode_backend) {
+            ggml_backend_free(ctx->decode_backend);
+            ctx->decode_backend = nullptr;
+        }
+        ctx->decode_pred = {};
+        ctx->decode_joint = {};
     };
+
+    ctx->decode_ctx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+    if (!ctx->decode_ctx) {
+        fail();
+        return;
+    }
+    const bool host_resident = ggml_backend_is_cpu(ctx->backend);
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> copies;
+    std::vector<ggml_tensor*> zero_biases;
+
+    auto add_weight = [&](ggml_tensor* src) -> ggml_tensor* {
+        if (host_resident)
+            return src;
+        ggml_tensor* dst = ggml_new_tensor(ctx->decode_ctx, src->type, ggml_n_dims(src), src->ne);
+        copies.emplace_back(src, dst);
+        return dst;
+    };
+    auto add_bias = [&](ggml_tensor* src, ggml_tensor* shape_like) -> ggml_tensor* {
+        if (!src) {
+            ggml_tensor* dst =
+                ggml_new_tensor(ctx->decode_ctx, GGML_TYPE_F32, ggml_n_dims(shape_like), shape_like->ne);
+            zero_biases.push_back(dst);
+            return dst;
+        }
+        if (host_resident && src->type == GGML_TYPE_F32)
+            return src;
+        ggml_tensor* dst = ggml_new_tensor(ctx->decode_ctx, GGML_TYPE_F32, ggml_n_dims(src), src->ne);
+        copies.emplace_back(src, dst);
+        return dst;
+    };
+
     const auto& p = ctx->model.predictor;
     const auto& j = ctx->model.joint;
-    auto& W = ctx->pred_w;
-    auto& J = ctx->joint_w;
     auto& dp = ctx->decode_pred;
     auto& dj = ctx->decode_joint;
-    dp.embed_w = wrap(p.embed_w, W.embed);
-    dp.lstm0_w_ih = wrap(p.lstm0_w_ih, W.w_ih_0);
-    dp.lstm0_b_ih = wrap(p.lstm0_b_ih, W.b_ih_0);
-    dp.lstm0_w_hh = wrap(p.lstm0_w_hh, W.w_hh_0);
-    dp.lstm0_b_hh = wrap(p.lstm0_b_ih, W.b_hh_0);
-    dp.lstm1_w_ih = wrap(p.lstm1_w_ih, W.w_ih_1);
-    dp.lstm1_b_ih = wrap(p.lstm1_b_ih, W.b_ih_1);
-    dp.lstm1_w_hh = wrap(p.lstm1_w_hh, W.w_hh_1);
-    dp.lstm1_b_hh = wrap(p.lstm1_b_ih, W.b_hh_1);
-    dj.enc_w = wrap(j.enc_w, J.enc_w);
-    dj.pred_w = wrap(j.pred_w, J.pred_w);
-    dj.pred_b = wrap(j.pred_b, J.pred_b);
-    dj.out_w = wrap(j.out_w, J.out_w);
-    dj.out_b = wrap(j.out_b, J.out_b);
+    dp.embed_w = add_weight(p.embed_w);
+    dp.lstm0_w_ih = add_weight(p.lstm0_w_ih);
+    dp.lstm0_b_ih = add_bias(p.lstm0_b_ih, p.lstm0_b_ih);
+    dp.lstm0_w_hh = add_weight(p.lstm0_w_hh);
+    dp.lstm0_b_hh = add_bias(p.lstm0_b_hh, p.lstm0_b_ih);
+    dp.lstm1_w_ih = add_weight(p.lstm1_w_ih);
+    dp.lstm1_b_ih = add_bias(p.lstm1_b_ih, p.lstm1_b_ih);
+    dp.lstm1_w_hh = add_weight(p.lstm1_w_hh);
+    dp.lstm1_b_hh = add_bias(p.lstm1_b_hh, p.lstm1_b_ih);
+    dj.enc_w = add_weight(j.enc_w);
+    dj.pred_w = add_weight(j.pred_w);
+    dj.pred_b = add_bias(j.pred_b, j.pred_b);
+    dj.out_w = add_weight(j.out_w);
+    dj.out_b = add_bias(j.out_b, j.out_b);
+
+    if (!copies.empty() || !zero_biases.empty()) {
+        ctx->decode_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx->decode_ctx, ggml_backend_cpu_buffer_type());
+        if (!ctx->decode_buf) {
+            fail();
+            return;
+        }
+        for (const auto& pair : copies) {
+            if (pair.first->type == pair.second->type) {
+                ggml_backend_tensor_get(pair.first, pair.second->data, 0, ggml_nbytes(pair.first));
+            } else {
+                auto tmp = tensor_to_f32(pair.first);
+                memcpy(pair.second->data, tmp.data(), ggml_nbytes(pair.second));
+            }
+        }
+        for (ggml_tensor* dst : zero_biases)
+            memset(dst->data, 0, ggml_nbytes(dst));
+    }
+
+    ctx->decode_enc_b = tensor_to_f32(j.enc_b);
+}
+
+static bool parakeet_project_enc(parakeet_context* ctx, const float* enc, int T_enc, std::vector<float>& out) {
+    if (T_enc <= 0) {
+        out.clear();
+        return true;
+    }
+    const auto& hp = ctx->model.hparams;
+    const int d_model = (int)hp.d_model;
+    const int joint_hidden = (int)hp.joint_hidden;
+    out.resize((size_t)T_enc * joint_hidden);
+    ggml_context* pc = ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true});
+    ggml_tensor* in = ggml_new_tensor_2d(pc, GGML_TYPE_F32, d_model, T_enc);
+    in->data = const_cast<float*>(enc);
+    ggml_tensor* proj = ggml_mul_mat(pc, ctx->decode_joint.enc_w, in);
+    proj->data = out.data();
+    ggml_cgraph* pg = ggml_new_graph(pc);
+    ggml_build_forward_expand(pg, proj);
+    const enum ggml_status status = ggml_backend_graph_compute(ctx->decode_backend, pg);
+    ggml_free(pc);
+    if (status != GGML_STATUS_SUCCESS) {
+        out.clear();
+        return false;
+    }
+    for (int t = 0; t < T_enc; t++) {
+        float* dst = out.data() + (size_t)t * joint_hidden;
+        for (int k = 0; k < joint_hidden; k++)
+            dst[k] += ctx->decode_enc_b[k];
+    }
+    return true;
 }
 
 // Returns whether to use ggml decode, and builds the persistent `gdec` when so.
@@ -1673,11 +1766,17 @@ static bool parakeet_init_ggml_decoder(parakeet_context* ctx, core_rnnt_ggml::De
         parakeet_init_decode_backend(ctx);
         const auto& p = ctx->decode_pred;
         const auto& j = ctx->decode_joint;
-        core_rnnt_ggml::decoder_init(gdec, ctx->decode_backend, p.embed_w, p.lstm0_w_ih, p.lstm0_b_ih, p.lstm0_w_hh,
-                                     p.lstm0_b_hh, p.lstm1_w_ih, p.lstm1_b_ih, p.lstm1_w_hh, p.lstm1_b_hh, j.pred_w,
-                                     j.pred_b, j.out_w, j.out_b, (int)ctx->model.hparams.pred_hidden,
-                                     (int)ctx->model.hparams.joint_hidden);
+        ggml_dec = ctx->decode_backend != nullptr &&
+                   core_rnnt_ggml::decoder_init(gdec, ctx->decode_backend, p.embed_w, p.lstm0_w_ih, p.lstm0_b_ih,
+                                                p.lstm0_w_hh, p.lstm0_b_hh, p.lstm1_w_ih, p.lstm1_b_ih, p.lstm1_w_hh,
+                                                p.lstm1_b_hh, j.pred_w, j.pred_b, j.out_w, j.out_b,
+                                                (int)ctx->model.hparams.pred_hidden,
+                                                (int)ctx->model.hparams.joint_hidden);
     }
+    if (!ggml_dec)
+        parakeet_init_pred_weights(ctx);
+    if (!ggml_dec || !gdec.active())
+        parakeet_init_joint_weights(ctx);
     return ggml_dec;
 }
 
@@ -1707,12 +1806,12 @@ static void parakeet_joint_step_ggml(parakeet_context* ctx, core_rnnt_ggml::Deco
 
 static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context* ctx, const float* enc, int T_enc,
                                                                int d_model) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
-
     // §232: ggml decode default (see parakeet_init_ggml_decoder).
     core_rnnt_ggml::Decoder gdec;
     const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
+#if defined(HAVE_ACCELERATE)
+    parakeet_init_joint_weights(ctx);
+#endif
     const bool time_dec = crispasr_env::get("CRISPASR_PARAKEET_DECODE_TIMING") != nullptr;
     auto _dt0 = std::chrono::steady_clock::now();
 
@@ -1721,11 +1820,14 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context*
     const int n_vocab_blk = blank_id + 1;      // 8193 (vocab + blank)
     const int n_dur = (int)hp.n_tdt_durations; // 5
     const int max_per_step = 10;               // safety: cap predictor advances per t
+    const int H = (int)hp.pred_hidden;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
 
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
-    if (J.vocab_total != n_vocab_blk + n_dur) {
-        fprintf(stderr, "parakeet: joint vocab_total mismatch (%d vs expected %d)\n", J.vocab_total,
+    if (vocab_total != n_vocab_blk + n_dur) {
+        fprintf(stderr, "parakeet: joint vocab_total mismatch (%d vs expected %d)\n", vocab_total,
                 n_vocab_blk + n_dur);
     }
 
@@ -1733,7 +1835,7 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context*
     emitted.reserve(256);
 
     parakeet_lstm_state state;
-    lstm_init_state(state, W.H);
+    lstm_init_state(state, H);
 
     // SOS / first input is the blank token (NeMo convention)
     std::vector<float> pred_out;
@@ -1761,46 +1863,39 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context*
             }(),
             (double)pred_out[0], (double)pred_out[1], (double)pred_out[2], (double)pred_out[3]);
 
-    std::vector<float> proj_e(J.joint_hidden);
-    std::vector<float> logits(J.vocab_total);
+    std::vector<float> logits(vocab_total);
 
     // §232: Pre-compute ALL encoder projections upfront.
     // Replaces T_enc individual sgemv calls inside the decode loop with
     // a single bulk computation. On macOS uses batched sgemm; on Linux
     // falls back to per-frame sgemv (still benefits from locality).
-    std::vector<float> all_proj_e((size_t)T_enc * J.joint_hidden);
+    std::vector<float> all_proj_e;
     {
-        for (int t = 0; t < T_enc; t++) {
-            if (parakeet_should_abort(ctx))
-                return {};
-            float* dst = all_proj_e.data() + (size_t)t * J.joint_hidden;
-            std::copy(J.enc_b.begin(), J.enc_b.end(), dst);
-        }
-#if defined(HAVE_ACCELERATE)
-        // Batched sgemm: all_proj_e[T_enc, Jh] += enc[T_enc, d] @ enc_w^T[d, Jh]
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, J.joint_hidden, J.d_model, 1.0f, enc, J.d_model,
-                    J.enc_w.data(), J.d_model, 1.0f, all_proj_e.data(), J.joint_hidden);
-#else
+#if !defined(HAVE_ACCELERATE)
         if (gdec.active()) {
-            std::vector<float> projected(all_proj_e.size());
-            ggml_context* pc = ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true});
-            ggml_tensor* in = ggml_new_tensor_2d(pc, GGML_TYPE_F32, J.d_model, T_enc);
-            in->data = const_cast<float*>(enc);
-            ggml_tensor* proj = ggml_mul_mat(pc, ctx->decode_joint.enc_w, in);
-            proj->data = projected.data();
-            ggml_cgraph* pg = ggml_new_graph(pc);
-            ggml_build_forward_expand(pg, proj);
-            ggml_backend_graph_compute(ctx->decode_backend, pg);
-            ggml_free(pc);
-            for (size_t n = 0; n < all_proj_e.size(); n++)
-                all_proj_e[n] += projected[n];
-        } else {
+            if (parakeet_should_abort(ctx) || !parakeet_project_enc(ctx, enc, T_enc, all_proj_e))
+                return {};
+        } else
+#endif
+        {
+            all_proj_e.resize((size_t)T_enc * Jh);
+            for (int t = 0; t < T_enc; t++) {
+                if (parakeet_should_abort(ctx))
+                    return {};
+                float* dst = all_proj_e.data() + (size_t)t * Jh;
+                std::copy(J.enc_b.begin(), J.enc_b.end(), dst);
+            }
+#if defined(HAVE_ACCELERATE)
+            // Batched sgemm: all_proj_e[T_enc, Jh] += enc[T_enc, d] @ enc_w^T[d, Jh]
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, Jh, J.d_model, 1.0f, enc, J.d_model,
+                        J.enc_w.data(), J.d_model, 1.0f, all_proj_e.data(), Jh);
+#else
             // Per-frame fallback (still better than computing inside the loop
             // where cache misses on enc[] are random due to dur_skip advances)
             for (int t = 0; t < T_enc; t++) {
-                float* dst = all_proj_e.data() + (size_t)t * J.joint_hidden;
+                float* dst = all_proj_e.data() + (size_t)t * Jh;
                 const float* enc_t = enc + (size_t)t * J.d_model;
-                for (int i = 0; i < J.joint_hidden; i++) {
+                for (int i = 0; i < Jh; i++) {
                     float s = dst[i]; // already has enc_b[i]
                     const float* row = J.enc_w.data() + (size_t)i * J.d_model;
                     for (int k = 0; k < J.d_model; k++)
@@ -1808,8 +1903,8 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context*
                     dst[i] = s;
                 }
             }
-        }
 #endif
+        }
     }
 
     // Sampling state — only touched when ctx->decode_temperature > 0.
@@ -1827,18 +1922,16 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode(parakeet_context*
     while (t < T_enc) {
         if (parakeet_should_abort(ctx))
             return {};
-        // §232: use pre-computed projection instead of per-frame sgemv
-        std::copy(all_proj_e.data() + (size_t)t * J.joint_hidden, all_proj_e.data() + (size_t)(t + 1) * J.joint_hidden,
-                  proj_e.data());
+        const float* proj_t = all_proj_e.data() + (size_t)t * Jh;
 
         int n_inner = 0;
         while (n_inner < max_per_step) {
             if (parakeet_should_abort(ctx))
                 return {};
             if (ggml_dec)
-                parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), pred_out.data(), logits);
+                parakeet_joint_step_ggml(ctx, gdec, proj_t, pred_out.data(), logits);
             else
-                joint_step(J, proj_e.data(), pred_out.data(), logits);
+                joint_step(J, proj_t, pred_out.data(), logits);
 
             // CTC-WS phrase boost on vocab logits (not duration logits)
             if (has_hotwords)
@@ -2192,22 +2285,23 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_decode_batched(parakeet_
 
 static std::vector<parakeet_emitted_token> parakeet_tdt_beam_decode(parakeet_context* ctx, const float* enc, int T_enc,
                                                                     int d_model, int beam_size) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
+    core_rnnt_ggml::Decoder gdec;
+    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     const auto& hp = ctx->model.hparams;
     const int blank_id = (int)hp.blank_id;
     const int n_vocab_blk = blank_id + 1;
     const int n_dur = (int)hp.n_tdt_durations;
     const int max_per_step = 10;
+    const int H = (int)hp.pred_hidden;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
 
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
 
     const bool has_hotwords = !ctx->hotword_trie.empty();
     const int B = std::max(1, beam_size);
-    core_rnnt_ggml::Decoder gdec;
-    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     // Per-hypothesis state
     struct Hyp {
@@ -2225,7 +2319,7 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_beam_decode(parakeet_con
     std::vector<Hyp> beam(1);
     {
         auto& h = beam[0];
-        lstm_init_state(h.lstm, W.H);
+        lstm_init_state(h.lstm, H);
         if (ggml_dec)
             parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
         else
@@ -2233,8 +2327,11 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_beam_decode(parakeet_con
         h.emitted.reserve(256);
     }
 
-    std::vector<float> proj_e(J.joint_hidden);
-    std::vector<float> logits(J.vocab_total);
+    std::vector<float> all_proj_e;
+    if (gdec.active() && !parakeet_project_enc(ctx, enc, T_enc, all_proj_e))
+        return {};
+    std::vector<float> proj_e(Jh);
+    std::vector<float> logits(vocab_total);
 
     // Main loop: iterate until all beams finish (t >= T_enc)
     for (;;) {
@@ -2268,11 +2365,15 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_beam_decode(parakeet_con
             }
 
             // Project encoder frame and run joint head
-            joint_proj_enc(J, enc + (size_t)h.t * d_model, proj_e);
-            if (ggml_dec)
-                parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
+            const float* proj_t = proj_e.data();
+            if (gdec.active())
+                proj_t = all_proj_e.data() + (size_t)h.t * Jh;
             else
-                joint_step(J, proj_e.data(), h.pred_out.data(), logits);
+                joint_proj_enc(J, enc + (size_t)h.t * d_model, proj_e);
+            if (ggml_dec)
+                parakeet_joint_step_ggml(ctx, gdec, proj_t, h.pred_out.data(), logits);
+            else
+                joint_step(J, proj_t, h.pred_out.data(), logits);
 
             // Hotword phrase boost on vocab logits
             if (has_hotwords)
@@ -2418,21 +2519,22 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_beam_decode(parakeet_con
 
 static std::vector<parakeet_emitted_token> parakeet_rnnt_beam_decode(parakeet_context* ctx, const float* enc, int T_enc,
                                                                      int d_model, int beam_size) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
+    core_rnnt_ggml::Decoder gdec;
+    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     const auto& hp = ctx->model.hparams;
     const int blank_id = (int)hp.blank_id;
     const int n_vocab_blk = blank_id + 1;
     const int max_per_step = 10;
+    const int H = (int)hp.pred_hidden;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
 
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
 
     const bool has_hotwords = !ctx->hotword_trie.empty();
     const int B = std::max(1, beam_size);
-    core_rnnt_ggml::Decoder gdec;
-    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     struct Hyp {
         parakeet_lstm_state lstm;
@@ -2448,18 +2550,19 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_beam_decode(parakeet_co
     std::vector<Hyp> beam(1);
     {
         auto& h = beam[0];
-        lstm_init_state(h.lstm, W.H);
+        lstm_init_state(h.lstm, H);
         if (ggml_dec)
-            parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
-        else if (ggml_dec)
             parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
         else
             predictor_step(W, blank_id, h.lstm, h.pred_out);
         h.emitted.reserve(256);
     }
 
-    std::vector<float> proj_e(J.joint_hidden);
-    std::vector<float> logits(J.vocab_total);
+    std::vector<float> all_proj_e;
+    if (gdec.active() && !parakeet_project_enc(ctx, enc, T_enc, all_proj_e))
+        return {};
+    std::vector<float> proj_e(Jh);
+    std::vector<float> logits(vocab_total);
 
     for (;;) {
         bool any_active = false;
@@ -2487,13 +2590,15 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_beam_decode(parakeet_co
                 continue;
             }
 
-            joint_proj_enc(J, enc + (size_t)h.t * d_model, proj_e);
-            if (ggml_dec)
-                parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
-            else if (ggml_dec)
-                parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
+            const float* proj_t = proj_e.data();
+            if (gdec.active())
+                proj_t = all_proj_e.data() + (size_t)h.t * Jh;
             else
-                joint_step(J, proj_e.data(), h.pred_out.data(), logits);
+                joint_proj_enc(J, enc + (size_t)h.t * d_model, proj_e);
+            if (ggml_dec)
+                parakeet_joint_step_ggml(ctx, gdec, proj_t, h.pred_out.data(), logits);
+            else
+                joint_step(J, proj_t, h.pred_out.data(), logits);
             if (has_hotwords)
                 core_context_bias::apply_bias(ctx->hotword_trie, h.hw_state, logits.data(), n_vocab_blk,
                                               ctx->hotword_boost);
@@ -2568,8 +2673,6 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_beam_decode(parakeet_co
                     core_context_bias::advance(ctx->hotword_trie, nh.hw_state, c.token);
                 if (ggml_dec)
                     parakeet_predictor_step_ggml(ctx, gdec, c.token, nh.lstm, nh.pred_out);
-                else if (ggml_dec)
-                    parakeet_predictor_step_ggml(ctx, gdec, c.token, nh.lstm, nh.pred_out);
                 else
                     predictor_step(W, c.token, nh.lstm, nh.pred_out);
                 nh.t = parent.t;
@@ -2614,8 +2717,8 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_beam_decode(parakeet_co
 static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_context* ctx, const float* enc, int T_enc,
                                                                     int d_model, int beam_size, int maes_num_steps = 2,
                                                                     float maes_gamma = 2.3f, int maes_beta = 2) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
+    core_rnnt_ggml::Decoder gdec;
+    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     const auto& hp = ctx->model.hparams;
     const int blank_id = (int)hp.blank_id;
@@ -2623,8 +2726,9 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
     const int n_dur = (int)hp.n_tdt_durations;
     const int B = std::max(1, beam_size);
     const int topk = B + maes_beta; // candidates per hypothesis
-    core_rnnt_ggml::Decoder gdec;
-    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
+    const int H = (int)hp.pred_hidden;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
 
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
@@ -2642,22 +2746,27 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
     kept.resize(1);
     {
         auto& h = kept[0];
-        lstm_init_state(h.lstm, W.H);
+        lstm_init_state(h.lstm, H);
         if (ggml_dec)
-            parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
-        else if (ggml_dec)
             parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
         else
             predictor_step(W, blank_id, h.lstm, h.pred_out);
         h.emitted.reserve(256);
     }
 
-    std::vector<float> proj_e(J.joint_hidden);
-    std::vector<float> logits(J.vocab_total);
+    std::vector<float> all_proj_e;
+    if (gdec.active() && !parakeet_project_enc(ctx, enc, T_enc, all_proj_e))
+        return {};
+    std::vector<float> proj_e(Jh);
+    std::vector<float> logits(vocab_total);
 
     for (int t = 0; t < T_enc; /* advanced inside */) {
         // Pre-compute encoder projection for this frame
-        joint_proj_enc(J, enc + (size_t)t * d_model, proj_e);
+        const float* proj_t = proj_e.data();
+        if (gdec.active())
+            proj_t = all_proj_e.data() + (size_t)t * Jh;
+        else
+            joint_proj_enc(J, enc + (size_t)t * d_model, proj_e);
 
         // Working set for this frame: start with kept_hyps
         std::vector<Hyp> hyps = kept;
@@ -2669,11 +2778,9 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
             for (auto& h : hyps) {
                 // Joint step
                 if (ggml_dec)
-                    parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
-                else if (ggml_dec)
-                    parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
+                    parakeet_joint_step_ggml(ctx, gdec, proj_t, h.pred_out.data(), logits);
                 else
-                    joint_step(J, proj_e.data(), h.pred_out.data(), logits);
+                    joint_step(J, proj_t, h.pred_out.data(), logits);
                 // Duration: always argmax over duration head
                 int dur_id = 0;
                 float dur_lp = logits[n_vocab_blk];
@@ -2741,8 +2848,6 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
                         // Advance predictor for non-blank
                         if (ggml_dec)
                             parakeet_predictor_step_ggml(ctx, gdec, ex.token, nh.lstm, nh.pred_out);
-                        else if (ggml_dec)
-                            parakeet_predictor_step_ggml(ctx, gdec, ex.token, nh.lstm, nh.pred_out);
                         else
                             predictor_step(W, ex.token, nh.lstm, nh.pred_out);
                         list_exp.push_back(std::move(nh));
@@ -2763,11 +2868,9 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
                 // non-blank hyps so they can compete with blank hyps.
                 for (auto& nh : list_exp) {
                     if (ggml_dec)
-                        parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), nh.pred_out.data(), logits);
-                    else if (ggml_dec)
-                        parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), nh.pred_out.data(), logits);
+                        parakeet_joint_step_ggml(ctx, gdec, proj_t, nh.pred_out.data(), logits);
                     else
-                        joint_step(J, proj_e.data(), nh.pred_out.data(), logits);
+                        joint_step(J, proj_t, nh.pred_out.data(), logits);
                     float max_l = logits[0];
                     for (int v = 1; v < n_vocab_blk; v++)
                         if (logits[v] > max_l)
@@ -2816,16 +2919,17 @@ static std::vector<parakeet_emitted_token> parakeet_tdt_maes_decode(parakeet_con
 static std::vector<parakeet_emitted_token> parakeet_rnnt_maes_decode(parakeet_context* ctx, const float* enc, int T_enc,
                                                                      int d_model, int beam_size, int maes_num_steps = 2,
                                                                      float maes_gamma = 2.3f, int maes_beta = 2) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
+    core_rnnt_ggml::Decoder gdec;
+    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
 
     const auto& hp = ctx->model.hparams;
     const int blank_id = (int)hp.blank_id;
     const int n_vocab_blk = blank_id + 1;
     const int B = std::max(1, beam_size);
     const int topk = B + maes_beta;
-    core_rnnt_ggml::Decoder gdec;
-    const bool ggml_dec = parakeet_init_ggml_decoder(ctx, gdec);
+    const int H = (int)hp.pred_hidden;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
 
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
@@ -2840,21 +2944,26 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_maes_decode(parakeet_co
     std::vector<Hyp> kept(1);
     {
         auto& h = kept[0];
-        lstm_init_state(h.lstm, W.H);
+        lstm_init_state(h.lstm, H);
         if (ggml_dec)
-            parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
-        else if (ggml_dec)
             parakeet_predictor_step_ggml(ctx, gdec, blank_id, h.lstm, h.pred_out);
         else
             predictor_step(W, blank_id, h.lstm, h.pred_out);
         h.emitted.reserve(256);
     }
 
-    std::vector<float> proj_e(J.joint_hidden);
-    std::vector<float> logits(J.vocab_total);
+    std::vector<float> all_proj_e;
+    if (gdec.active() && !parakeet_project_enc(ctx, enc, T_enc, all_proj_e))
+        return {};
+    std::vector<float> proj_e(Jh);
+    std::vector<float> logits(vocab_total);
 
     for (int t = 0; t < T_enc; t++) {
-        joint_proj_enc(J, enc + (size_t)t * d_model, proj_e);
+        const float* proj_t = proj_e.data();
+        if (gdec.active())
+            proj_t = all_proj_e.data() + (size_t)t * Jh;
+        else
+            joint_proj_enc(J, enc + (size_t)t * d_model, proj_e);
 
         std::vector<Hyp> hyps = kept;
         std::vector<Hyp> list_b;
@@ -2864,11 +2973,9 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_maes_decode(parakeet_co
 
             for (auto& h : hyps) {
                 if (ggml_dec)
-                    parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
-                else if (ggml_dec)
-                    parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), h.pred_out.data(), logits);
+                    parakeet_joint_step_ggml(ctx, gdec, proj_t, h.pred_out.data(), logits);
                 else
-                    joint_step(J, proj_e.data(), h.pred_out.data(), logits);
+                    joint_step(J, proj_t, h.pred_out.data(), logits);
                 // Log-softmax over vocab+blank
                 float max_l = logits[0];
                 for (int v = 1; v < n_vocab_blk; v++)
@@ -2923,11 +3030,9 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_maes_decode(parakeet_co
             } else {
                 for (auto& nh : list_exp) {
                     if (ggml_dec)
-                        parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), nh.pred_out.data(), logits);
-                    else if (ggml_dec)
-                        parakeet_joint_step_ggml(ctx, gdec, proj_e.data(), nh.pred_out.data(), logits);
+                        parakeet_joint_step_ggml(ctx, gdec, proj_t, nh.pred_out.data(), logits);
                     else
-                        joint_step(J, proj_e.data(), nh.pred_out.data(), logits);
+                        joint_step(J, proj_t, nh.pred_out.data(), logits);
                     float max_l = logits[0];
                     for (int v = 1; v < n_vocab_blk; v++)
                         if (logits[v] > max_l)
@@ -2968,25 +3073,6 @@ static std::vector<parakeet_emitted_token> parakeet_rnnt_maes_decode(parakeet_co
 //   - real token → advance predictor, stay on same frame
 //   - max_per_step cap forces frame advance to guarantee progress
 
-static void parakeet_project_enc(parakeet_context* ctx, const float* enc, int T_enc, std::vector<float>& out) {
-    const auto& J = ctx->joint_w;
-    out.resize((size_t)T_enc * J.joint_hidden);
-    ggml_context* pc = ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true});
-    ggml_tensor* in = ggml_new_tensor_2d(pc, GGML_TYPE_F32, J.d_model, T_enc);
-    in->data = const_cast<float*>(enc);
-    ggml_tensor* proj = ggml_mul_mat(pc, ctx->decode_joint.enc_w, in);
-    proj->data = out.data();
-    ggml_cgraph* pg = ggml_new_graph(pc);
-    ggml_build_forward_expand(pg, proj);
-    ggml_backend_graph_compute(ctx->decode_backend, pg);
-    ggml_free(pc);
-    for (int t = 0; t < T_enc; t++) {
-        float* dst = out.data() + (size_t)t * J.joint_hidden;
-        for (int k = 0; k < J.joint_hidden; k++)
-            dst[k] += J.enc_b[k];
-    }
-}
-
 struct parakeet_rnnt_stream {
     core_rnnt_ggml::Decoder gdec;
     bool ggml_dec = false;
@@ -2998,20 +3084,19 @@ struct parakeet_rnnt_stream {
 };
 
 static void parakeet_rnnt_stream_init(parakeet_context* ctx, parakeet_rnnt_stream& s) {
-    parakeet_init_pred_weights(ctx);
-    parakeet_init_joint_weights(ctx);
-
-    const int blank_id = (int)ctx->model.hparams.blank_id; // vocab_size
-    const int n_vocab_blk = blank_id + 1;                  // vocab + blank
+    const auto& hp = ctx->model.hparams;
+    const int blank_id = (int)hp.blank_id; // vocab_size
+    const int n_vocab_blk = blank_id + 1;  // vocab + blank
+    const int H = (int)hp.pred_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
     s.ggml_dec = parakeet_init_ggml_decoder(ctx, s.gdec);
 
-    if (ctx->joint_w.vocab_total != n_vocab_blk) {
-        fprintf(stderr, "parakeet: RNNT joint vocab_total mismatch (%d vs expected %d)\n", ctx->joint_w.vocab_total,
-                n_vocab_blk);
+    if (vocab_total != n_vocab_blk) {
+        fprintf(stderr, "parakeet: RNNT joint vocab_total mismatch (%d vs expected %d)\n", vocab_total, n_vocab_blk);
     }
 
     s.emitted.reserve(256);
-    lstm_init_state(s.state, ctx->pred_w.H);
+    lstm_init_state(s.state, H);
     if (s.ggml_dec)
         parakeet_predictor_step_ggml(ctx, s.gdec, blank_id, s.state, s.pred_out);
     else
@@ -3020,9 +3105,12 @@ static void parakeet_rnnt_stream_init(parakeet_context* ctx, parakeet_rnnt_strea
 
 static void parakeet_rnnt_stream_decode(parakeet_context* ctx, parakeet_rnnt_stream& s, const float* enc, int T_enc,
                                         int d_model) {
-    const int blank_id = (int)ctx->model.hparams.blank_id; // vocab_size
-    const int n_vocab_blk = blank_id + 1;                  // vocab + blank
+    const auto& hp = ctx->model.hparams;
+    const int blank_id = (int)hp.blank_id; // vocab_size
+    const int n_vocab_blk = blank_id + 1;  // vocab + blank
     const int max_per_step = 10;
+    const int Jh = (int)hp.joint_hidden;
+    const int vocab_total = (int)ctx->model.joint.out_b->ne[0];
     core_rnnt_ggml::Decoder& gdec = s.gdec;
     const bool ggml_dec = s.ggml_dec;
     parakeet_lstm_state& state = s.state;
@@ -3033,11 +3121,11 @@ static void parakeet_rnnt_stream_decode(parakeet_context* ctx, parakeet_rnnt_str
     auto& W = ctx->pred_w;
     auto& J = ctx->joint_w;
 
-    std::vector<float> proj_e(J.joint_hidden);
+    std::vector<float> proj_e(Jh);
     std::vector<float> proj_all;
-    if (gdec.active())
-        parakeet_project_enc(ctx, enc, T_enc, proj_all);
-    std::vector<float> logits(J.vocab_total);
+    if (gdec.active() && !parakeet_project_enc(ctx, enc, T_enc, proj_all))
+        return;
+    std::vector<float> logits(vocab_total);
 
     const bool has_hotwords = !ctx->hotword_trie.empty();
 
@@ -3045,7 +3133,7 @@ static void parakeet_rnnt_stream_decode(parakeet_context* ctx, parakeet_rnnt_str
     while (t < T_enc) {
         const float* proj_t = proj_e.data();
         if (gdec.active())
-            proj_t = proj_all.data() + (size_t)t * J.joint_hidden;
+            proj_t = proj_all.data() + (size_t)t * Jh;
         else
             joint_proj_enc(J, enc + (size_t)t * d_model, proj_e);
 
@@ -3284,6 +3372,8 @@ extern "C" void parakeet_free(struct parakeet_context* ctx) {
         ggml_threadpool_free(ctx->decode_pool);
     if (ctx->decode_backend)
         ggml_backend_free(ctx->decode_backend);
+    if (ctx->decode_buf)
+        ggml_backend_buffer_free(ctx->decode_buf);
     if (ctx->decode_ctx)
         ggml_free(ctx->decode_ctx);
     ctx->model.pw_q8.free();
